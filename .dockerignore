@@ -1,0 +1,22 @@
+# Keep secrets and local config out of the build context.
+.env
+secrets.env
+rakomqtt.yaml
+
+# VCS / CI / docs - not needed to build the wheel.
+.git
+.github
+*.md
+docs
+tests
+
+# Python caches / build artifacts.
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.ruff_cache
+.mypy_cache
+*.egg-info
+.venv
+venv

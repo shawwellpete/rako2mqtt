@@ -1,0 +1,39 @@
+# rako2mqtt configuration. Copy to rakomqtt.yaml and edit for your setup.
+# Mounted into the container at /config/rakomqtt.yaml.
+# Secrets (mqtt password) come from .env via env_file in docker-compose.yml.
+
+bridge:
+  host: 192.168.1.50           # your Rako bridge IP (find it in rako.xml)
+  udp_port: 9761               # Rako default, leave as-is
+  transport: http              # reliable default; "udp" is lower-latency but can drop
+                               # commands on some bridge firmware. Start with http.
+  udp_inter_command_ms: 0      # only used when transport=udp
+  ack_timeout_ms: 300          # wait for the bridge echo before sending the next command
+  max_retries: 2               # retransmits per command on ack timeout
+  http_timeout_sec: 2.0        # only used when transport=http
+
+mqtt:
+  host: 192.168.1.10           # your MQTT broker IP
+  port: 1883
+  # username and password come from .env (MQTT_USERNAME, MQTT_PASSWORD)
+  client_id: rako2mqtt
+  base_topic: rako             # topic prefix; "rako" is the convention
+  retain: true
+
+# RGBW fixtures only. Plain dimmable rooms need NO entry here; they work
+# automatically through the rako/room/{room}/set topic. Each RGBW fixture maps
+# four Rako channels (red, green, blue, white) onto one composite HA light.
+# Find the room and channel numbers in your bridge's rako.xml.
+lights:
+  - id: lounge_rgbw            # becomes light.lounge_rgbw in HA
+    name: Lounge RGBW
+    room: 9
+    type: rgbw
+    channels: { r: 3, g: 4, b: 5, w: 6 }
+
+# Composite-publish debounce. 50ms coalesces the 4 channel broadcasts after an
+# HA RGBW write into a single state publish.
+rgbw_debounce_ms: 50
+
+# Set true for a smoke test: logs every intended command without sending it.
+dry_run: false

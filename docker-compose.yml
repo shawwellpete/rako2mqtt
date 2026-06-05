@@ -1,0 +1,20 @@
+services:
+  rako2mqtt:
+    container_name: rako2mqtt
+    build:
+      context: https://github.com/shawwellpete/rako2mqtt.git   # builds straight from GitHub on first `up`
+    # Once a prebuilt image is published, delete the `build:` block above and use:
+    #   image: ghcr.io/shawwellpete/rako2mqtt:latest
+    network_mode: host  # required: the Rako bridge sends UDP broadcasts on :9761
+    restart: unless-stopped
+    environment:
+      - TZ=Europe/London
+    env_file:
+      - ./.env
+    volumes:
+      - ./rakomqtt.yaml:/config/rakomqtt.yaml:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

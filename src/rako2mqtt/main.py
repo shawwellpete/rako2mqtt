@@ -1,0 +1,494 @@
+"""Async event-loop entry point. Wires MQTT, bridge UDP listener and HTTP commander."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import os
+import signal
+import sys
+from pathlib import Path
+
+import aiomqtt
+
+from . import __version__, config
+from . import mqtt as mqtt_mod
+from .ack import AckTracker
+from .bridge import listen_status, make_commander
+from .coalescer import Coalescer
+from .config import RgbwLight, Settings
+from .protocol import Command, CommandType, StatusFrame, brightness_to_scene
+from .scenes import MAX_SCENE, SceneCatalog, fetch_scene_catalog
+from .state import ChannelCache, CompositeDebouncer, CompositeState, split_rgbw_command
+
+log = logging.getLogger("rako2mqtt")
+
+
+async def _publish_channel_state(
+    client: aiomqtt.Client,
+    settings: Settings,
+    frame: StatusFrame,
+) -> None:
+    if frame.command == CommandType.SET_LEVEL:
+        topic = mqtt_mod.channel_state_topic(settings.mqtt.base_topic, frame.room, frame.channel)
+    else:
+        topic = mqtt_mod.room_state_topic(settings.mqtt.base_topic, frame.room)
+    payload = mqtt_mod.encode_channel_state(frame.brightness)
+    await client.publish(topic, payload=payload, qos=1, retain=settings.mqtt.retain)
+
+
+async def _publish_composite(
+    client: aiomqtt.Client,
+    settings: Settings,
+    light: RgbwLight,
+    state: CompositeState,
+) -> None:
+    topic = mqtt_mod.composite_state_topic(settings.mqtt.base_topic, light)
+    payload = mqtt_mod.encode_composite_state(state.brightness, state.rgbw)
+    await client.publish(topic, payload=payload, qos=1, retain=settings.mqtt.retain)
+
+
+def _scene_from_room_payload(payload: dict) -> int:
+    """Resolve the Rako scene number a room-level /set payload asks for.
+
+    Way B (0.4.0): an explicit {"scene": N} wins. Otherwise fall back to the
+    brightness->scene bucket mapping for backward compatibility.
+    """
+    if "scene" in payload:
+        return max(0, min(MAX_SCENE, int(payload["scene"])))
+    return brightness_to_scene(int(payload.get("brightness", 0)))
+
+
+def _commands_for_room(target: mqtt_mod.RoomTarget, payload: dict) -> list[Command]:
+    return [Command(room=target.room, channel=0, scene=_scene_from_room_payload(payload))]
+
+
+async def _publish_scene_state(
+    client: aiomqtt.Client,
+    settings: Settings,
+    cache: ChannelCache,
+    catalog: SceneCatalog | None,
+    room: int,
+    scene: int,
+) -> bool:
+    """Publish predicted per-channel + composite state for a fired scene.
+
+    Returns True if the scene was found in the catalog and state published. The
+    bridge does not echo per-channel SET_LEVEL frames after a scene, so without
+    this HA would show stale state. Looking the levels up from the bridge's own
+    rako.xml also primes the cache with accurate post-scene values, so a later
+    brightness-only nudge rescales from the right colour instead of from zero.
+    """
+    # Scene-event topic (0.4.3). Fire BEFORE the catalog lookup so it publishes
+    # for every scene fire on every path — wall-plate (on_frame), HA room
+    # command, and channel-0 OFF (scene 0) — including catalog-less / dummy
+    # rooms. Non-retained: this is a button-press EVENT, not state, so it must
+    # not replay on HA reconnect and re-drive lights. HA automations subscribe
+    # to rako/room/<N>/scene to mirror non-Rako (Zigbee) fixtures to the look.
+    await client.publish(
+        mqtt_mod.room_scene_topic(settings.mqtt.base_topic, room),
+        payload=mqtt_mod.encode_scene_event(scene),
+        qos=1,
+        retain=False,
+    )
+    if catalog is None:
+        return False
+    levels = catalog.levels_for(room, scene)
+    if levels is None:
+        return False
+    for channel, level in levels.items():
+        cache.update(room, channel, level)
+        topic = mqtt_mod.channel_state_topic(settings.mqtt.base_topic, room, channel)
+        await client.publish(
+            topic, payload=mqtt_mod.encode_channel_state(level), qos=1, retain=settings.mqtt.retain
+        )
+    for light in settings.lights:
+        if light.room != room:
+            continue
+        rgbw = (
+            levels.get(light.r, 0),
+            levels.get(light.g, 0),
+            levels.get(light.b, 0),
+            levels.get(light.w, 0),
+        )
+        await _publish_composite(
+            client,
+            settings,
+            light,
+            CompositeState(
+                state="ON" if max(rgbw) > 0 else "OFF", brightness=max(rgbw), rgbw=rgbw
+            ),
+        )
+    log.info("scene state synced room=%d scene=%d (%d channels)", room, scene, len(levels))
+    return True
+
+
+def _commands_for_channel(target: mqtt_mod.ChannelTarget, payload: dict) -> list[Command]:
+    # 0.3.6 (Option B): no diff-skip. Per-channel commands always fire.
+    # Rationale: the cache can be poisoned by HA optimistic state writes that land
+    # before the bridge acks (or by failed scene fires that never produce an ack
+    # frame), so cache==brightness is not a reliable proxy for "already there".
+    # 0.3.5's invalidate_room covered the room-target path; this drops the matching
+    # per-channel filter. Throughput rationale (avoid retained-state replay flood)
+    # is weakened now that the bridge is HTTP-serialised + ack-tracked.
+    brightness = int(payload.get("brightness", 0))
+    log.info("channel send room=%d ch=%d lev=%d", target.room, target.channel, brightness)
+    return [Command(room=target.room, channel=target.channel, brightness=brightness)]
+
+
+def _commands_for_light(
+    light: RgbwLight, payload: dict, cache: ChannelCache | None = None
+) -> list[Command]:
+    state = payload.get("state", "ON")
+    if state == "OFF":
+        targets = [(ch, 0) for ch in light.channels]
+    else:
+        color = payload.get("color") or {}
+        color_provided = any(k in color for k in ("r", "g", "b", "w"))
+        if color_provided:
+            # HA's rgbw convention: output per channel = color * brightness / 255.
+            # color is the shape, brightness is the scale; HA always sends both for
+            # rgbw lights with `brightness: true`. Do NOT renormalise color to peak
+            # 255 before scaling — that undoes the dim the user just dialled in.
+            r = int(color.get("r", 0))
+            g = int(color.get("g", 0))
+            b = int(color.get("b", 0))
+            w = int(color.get("w", 0))
+            brightness = int(payload.get("brightness", 255))
+            scaled = (
+                max(0, min(255, round(r * brightness / 255))),
+                max(0, min(255, round(g * brightness / 255))),
+                max(0, min(255, round(b * brightness / 255))),
+                max(0, min(255, round(w * brightness / 255))),
+            )
+        else:
+            # Brightness-only change or bare {state: ON}: keep the current colour
+            # ratio from the cache and rescale to the new brightness. HA sends a
+            # brightness slider move WITHOUT a color key; without this branch the
+            # split would see peak=0 and zero every channel.
+            if cache is not None:
+                cur = (
+                    cache.get(light.room, light.r),
+                    cache.get(light.room, light.g),
+                    cache.get(light.room, light.b),
+                    cache.get(light.room, light.w),
+                )
+            else:
+                cur = (0, 0, 0, 0)
+            cur_peak = max(cur)
+            new_brightness = (
+                int(payload["brightness"]) if "brightness" in payload else (cur_peak or 255)
+            )
+            if cur_peak == 0:
+                # Light was off / never lit and no colour was given. Default to white
+                # at the requested brightness rather than refuse to turn on.
+                scaled = (0, 0, 0, new_brightness)
+            else:
+                scaled = split_rgbw_command(cur, new_brightness)
+        targets = [
+            (light.r, scaled[0]),
+            (light.g, scaled[1]),
+            (light.b, scaled[2]),
+            (light.w, scaled[3]),
+        ]
+    # 0.3.6 (Option B): dropped per-channel diff-skip. The cache is used above
+    # only to reconstruct the current colour ratio for brightness-only changes;
+    # we no longer trust it as a proxy for "channel already at target" because
+    # HA optimistic-state writes and failed-ack scene fires can poison it. All
+    # four channels of the rgbw set are emitted; the bridge ignores no-ops cheaply
+    # under the HTTP transport. Sort so brighter channels go first: a RED -> GREEN
+    # transition turns green on (yellow briefly) before turning red off, avoiding
+    # a dark intermediate frame.
+    targets.sort(key=lambda t: -t[1])
+    return [Command(room=light.room, channel=ch, brightness=lev) for ch, lev in targets]
+
+
+async def _handle_inbound(
+    settings: Settings,
+    coalescer: Coalescer,
+    cache: ChannelCache,
+    message: aiomqtt.Message,
+    client: aiomqtt.Client,
+    catalog: SceneCatalog | None,
+) -> None:
+    # Retained-replay guard (0.4.3). HA's MQTT light integration publishes /set
+    # commands with retain=True, so on every (re)subscribe the broker replays the
+    # last command for EVERY topic. Those arrive with the retain flag set; a live
+    # press arrives retain=False. Acting on the replay re-fires the whole house on
+    # restart (the scene/blind "storm"). Ignore retained /set messages — only act
+    # on live commands. (getattr keeps unit tests that build bare messages working.)
+    if getattr(message, "retain", False):
+        log.debug("ignoring retained /set replay on %s", message.topic)
+        return
+    target = mqtt_mod.parse_set_topic(settings.mqtt, str(message.topic))
+    if target is None:
+        log.debug("ignoring unrecognised set topic: %s", message.topic)
+        return
+    try:
+        payload = mqtt_mod.decode_set_payload(message.payload if isinstance(message.payload, (bytes, bytearray)) else bytes(message.payload or b""))
+    except ValueError as exc:
+        log.warning("bad payload on %s: %s", message.topic, exc)
+        return
+    log.debug("inbound %s payload=%s", message.topic, payload)
+    if isinstance(target, mqtt_mod.RoomTarget):
+        scene = _scene_from_room_payload(payload)
+        key = f"room:{target.room}"
+        commands = [Command(room=target.room, channel=0, scene=scene)]
+        # A room-level command fires a Rako scene whose per-channel results the
+        # bridge does NOT echo. Publish the predicted state now from the catalog
+        # (0.4.0); this also primes the cache with accurate post-scene levels. If
+        # the scene is unknown, fall back to dropping the stale cache as before.
+        if not await _publish_scene_state(client, settings, cache, catalog, target.room, scene):
+            cache.invalidate_room(target.room)
+    elif isinstance(target, mqtt_mod.ChannelTarget):
+        key = f"channel:{target.room}:{target.channel}"
+        commands = _commands_for_channel(target, payload)
+        # Channel 0 is a Rako room-level "all" command, not a real channel: the
+        # bridge physically moves every channel in the room but only echoes
+        # channel 0, so the individual channel + composite RGBW entities go stale
+        # (lights off, HA still shows ON). 0.4.2: when channel 0 turns the room
+        # OFF, mirror it through the scene-0 state path (zero every known room
+        # channel + republish per-channel and composite OFF). An "all ON" has no
+        # single defined per-channel level, so for ON we drop the stale cache and
+        # let subsequent frames repopulate, as before.
+        if target.channel == 0:
+            if int(payload.get("brightness", 0)) == 0:
+                await _publish_scene_state(client, settings, cache, catalog, target.room, 0)
+            else:
+                cache.invalidate_room(target.room)
+    else:
+        light = next((light for light in settings.lights if light.id == target.light_id), None)
+        if light is None:
+            log.warning("set topic references unknown light id: %s", target.light_id)
+            return
+        key = f"light:{light.id}"
+        commands = _commands_for_light(light, payload, cache)
+    await coalescer.submit(key, commands)
+
+
+async def _drain_retained_state(
+    client: aiomqtt.Client,
+    settings: Settings,
+    cache: ChannelCache,
+    silence_sec: float = 1.0,
+) -> int:
+    """Consume retained state-topic messages until the broker goes quiet.
+
+    Returns the number of channels seeded. Called BEFORE /set subscriptions
+    are added, so the only inbound traffic is the state-topic retained drain.
+    Exits when `silence_sec` passes without a new message, or when 30s total
+    elapse (safety floor in case the broker keeps trickling).
+    """
+    primed = 0
+    deadline = asyncio.get_running_loop().time() + 30.0
+    iterator = aiter(client.messages)
+    while True:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            log.warning("retained drain hit 30s safety floor; proceeding")
+            break
+        try:
+            message = await asyncio.wait_for(anext(iterator), timeout=min(silence_sec, remaining))
+        except (TimeoutError, StopAsyncIteration):
+            break
+        topic = str(message.topic)
+        target = mqtt_mod.parse_channel_state_topic(settings.mqtt, topic)
+        if target is None:
+            # Unexpected during the drain window (only state topic is subscribed);
+            # log and ignore.
+            log.debug("drain saw non-state topic, ignoring: %s", topic)
+            continue
+        payload = (
+            message.payload
+            if isinstance(message.payload, bytes | bytearray)
+            else bytes(message.payload or b"")
+        )
+        brightness = mqtt_mod.decode_channel_state(payload)
+        if brightness is None:
+            continue
+        cache.update(target.room, target.channel, brightness)
+        primed += 1
+    return primed
+
+
+async def _maybe_prime_from_state_topic(
+    settings: Settings, cache: ChannelCache, message: aiomqtt.Message
+) -> bool:
+    """If `message` is a per-channel state-topic publish, update the cache.
+
+    Returns True if handled (caller should NOT route it to the /set inbound
+    handler). Live publishes from our own state writes also flow through here,
+    but cache.update is idempotent so the duplicate writes are harmless.
+
+    The point of this path is to absorb the burst of retained state-topic
+    messages the broker delivers on subscribe, so the cache starts populated
+    instead of all-zero. Combined with the diff filter in `_commands_for_light`,
+    this prevents HA's restart replay from sending floods of "set channel X to
+    its current value" no-op commands to the Rako bridge.
+    """
+    topic = str(message.topic)
+    target = mqtt_mod.parse_channel_state_topic(settings.mqtt, topic)
+    if target is None:
+        return False
+    payload = (
+        message.payload if isinstance(message.payload, bytes | bytearray) else bytes(message.payload or b"")
+    )
+    brightness = mqtt_mod.decode_channel_state(payload)
+    if brightness is None:
+        return True  # handled (state topic) even if undecodable
+    cache.update(target.room, target.channel, brightness)
+    log.debug("state-topic cache update room=%d ch=%d bri=%d", target.room, target.channel, brightness)
+    return True
+
+
+async def _run(settings: Settings) -> None:
+    cache = ChannelCache()
+    # Scene state sync (0.4.0): fetch the bridge's scene database once at boot.
+    # Best-effort -- a missing/unreachable catalog degrades to room-level
+    # brightness publishing, it never blocks startup.
+    catalog: SceneCatalog | None = None
+    if settings.bridge.scene_state_sync:
+        url = settings.bridge.scene_catalog_url or f"http://{settings.bridge.host}/rako.xml"
+        catalog = await fetch_scene_catalog(url, settings.bridge.scene_catalog_timeout_sec)
+        if catalog is None or catalog.is_empty:
+            log.warning(
+                "scene state sync ON but catalog unavailable; scene fires will "
+                "publish room-level brightness only"
+            )
+            catalog = None
+    # Ack tracker is only meaningful for the UDP transport, but instantiating
+    # it unconditionally keeps the on_frame callback simple. HTTP commander
+    # ignores it.
+    ack_tracker = AckTracker() if settings.bridge.transport == "udp" else None
+    stop_event = asyncio.Event()
+
+    def _signal_handler() -> None:
+        log.info("stop signal received")
+        stop_event.set()
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, _signal_handler)
+
+    async with aiomqtt.Client(
+        hostname=settings.mqtt.host,
+        port=settings.mqtt.port,
+        username=settings.mqtt.username,
+        password=settings.mqtt.password,
+        identifier=settings.mqtt.client_id,
+    ) as mqtt_client, make_commander(
+        settings.bridge, dry_run=settings.dry_run, ack_tracker=ack_tracker
+    ) as commander:
+        log.info("connected to mqtt %s:%d", settings.mqtt.host, settings.mqtt.port)
+
+        async def publish_composite(light: RgbwLight, state: CompositeState) -> None:
+            await _publish_composite(mqtt_client, settings, light, state)
+
+        debouncer = CompositeDebouncer(settings, cache, publish_composite)
+        coalescer = Coalescer(commander)
+
+        async def on_frame(frame: StatusFrame) -> None:
+            if frame.command == CommandType.SET_LEVEL:
+                cache.update(frame.room, frame.channel, frame.brightness)
+                if ack_tracker is not None:
+                    ack_tracker.notify(frame.room, frame.channel)
+            # Room-level state publish (back-compat: rako/room/N brightness).
+            await _publish_channel_state(mqtt_client, settings, frame)
+            if frame.command == CommandType.SET_LEVEL:
+                await debouncer.maybe_schedule(frame.room, frame.channel)
+            elif frame.command == CommandType.SET_SCENE:
+                # Wall-plate (or echoed app) scene fire: sync predicted per-channel
+                # + composite state so HA reflects the new look. No-op if unknown.
+                await _publish_scene_state(
+                    mqtt_client, settings, cache, catalog, frame.room, frame.scene or 0
+                )
+
+        udp_transport = await listen_status(settings.bridge, on_frame)
+
+        # Subscribe to per-channel STATE topics first and drain retained values
+        # into the cache before subscribing to /set topics. HA's MQTT light
+        # integration publishes /set commands with retain=True, so on reconnect
+        # the broker replays every previous command. Without a primed cache the
+        # diff filter cannot tell which of those are no-ops, and they all get
+        # sent to the bridge. Priming first means the diff filter is accurate
+        # by the time the first /set message lands.
+        state_filter = mqtt_mod.channel_state_filter(settings.mqtt.base_topic)
+        await mqtt_client.subscribe(state_filter, qos=1)
+        log.info("subscribed (cache-prime): %s", state_filter)
+        primed = await _drain_retained_state(mqtt_client, settings, cache, silence_sec=1.0)
+        log.info("cache primed: %d channels seeded from retained state", primed)
+        for topic in mqtt_mod.subscription_filters(settings.mqtt.base_topic):
+            await mqtt_client.subscribe(topic, qos=1)
+            log.info("subscribed: %s", topic)
+
+        async def consume() -> None:
+            async for message in mqtt_client.messages:
+                try:
+                    if await _maybe_prime_from_state_topic(settings, cache, message):
+                        continue
+                    await _handle_inbound(
+                        settings, coalescer, cache, message, mqtt_client, catalog
+                    )
+                except Exception:
+                    log.exception("error handling inbound %s", message.topic)
+
+        consumer = asyncio.create_task(consume())
+        worker = asyncio.create_task(coalescer.run())
+
+        await stop_event.wait()
+        log.info("shutting down")
+        consumer.cancel()
+        coalescer.stop()
+        udp_transport.close()
+        for task in (consumer, worker):
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+
+def _setup_logging(debug: bool) -> None:
+    level = logging.DEBUG if debug else logging.INFO
+    logging.basicConfig(
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        level=level,
+    )
+    logging.getLogger("aiomqtt").setLevel(logging.INFO if debug else logging.WARNING)
+    logging.getLogger("aiohttp").setLevel(logging.WARNING)
+
+
+def cli() -> None:
+    parser = argparse.ArgumentParser(description="rako2mqtt: Rako <-> MQTT bridge")
+    parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument(
+        "--config",
+        default=os.environ.get("RAKOMQTT_CONFIG", "/config/rakomqtt.yaml"),
+        help="path to rakomqtt.yaml (default: /config/rakomqtt.yaml or $RAKOMQTT_CONFIG)",
+    )
+    parser.add_argument("--debug", action="store_true", default=os.environ.get("DEBUG") == "1")
+    args = parser.parse_args()
+
+    _setup_logging(args.debug)
+
+    config_path = Path(args.config)
+    if not config_path.is_file():
+        log.error("config file not found: %s", config_path)
+        sys.exit(1)
+    settings = config.load(config_path)
+    log.info(
+        "starting rako2mqtt %s, %d rgbw lights, dry_run=%s",
+        __version__,
+        len(settings.lights),
+        settings.dry_run,
+    )
+
+    try:
+        asyncio.run(_run(settings))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    cli()

@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+*.egg-info/
+.env
+secrets.env
+*.bak
+.DS_Store
+
+# Your live config (copy from rakomqtt.example.yaml). May hold your bridge IP.
+rakomqtt.yaml
