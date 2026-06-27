@@ -371,81 +371,124 @@ async def _run(settings: Settings) -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, _signal_handler)
 
-    async with aiomqtt.Client(
-        hostname=settings.mqtt.host,
-        port=settings.mqtt.port,
-        username=settings.mqtt.username,
-        password=settings.mqtt.password,
-        identifier=settings.mqtt.client_id,
-    ) as mqtt_client, make_commander(
-        settings.bridge, dry_run=settings.dry_run, ack_tracker=ack_tracker
-    ) as commander:
-        log.info("connected to mqtt %s:%d", settings.mqtt.host, settings.mqtt.port)
+    # Reconnect-with-backoff loop. aiomqtt does NOT auto-reconnect: a single
+    # broker restart otherwise wedges the client forever -- every publish raises
+    # "[code:4] client is not currently connected" and the only cure is bouncing
+    # the container by hand. The whole session (client, commander, UDP listener,
+    # subscriptions, consumer) is torn down and re-established on each reconnect.
+    backoff_base = 1.0
+    backoff_cap = 30.0
+    backoff = backoff_base
+    while not stop_event.is_set():
+        udp_transport = None
+        consumer = None
+        worker = None
+        coalescer = None
+        try:
+            async with aiomqtt.Client(
+                hostname=settings.mqtt.host,
+                port=settings.mqtt.port,
+                username=settings.mqtt.username,
+                password=settings.mqtt.password,
+                identifier=settings.mqtt.client_id,
+            ) as mqtt_client, make_commander(
+                settings.bridge, dry_run=settings.dry_run, ack_tracker=ack_tracker
+            ) as commander:
+                log.info("connected to mqtt %s:%d", settings.mqtt.host, settings.mqtt.port)
+                backoff = backoff_base  # a healthy connect resets the backoff
 
-        async def publish_composite(light: RgbwLight, state: CompositeState) -> None:
-            await _publish_composite(mqtt_client, settings, light, state)
+                async def publish_composite(light: RgbwLight, state: CompositeState) -> None:
+                    await _publish_composite(mqtt_client, settings, light, state)
 
-        debouncer = CompositeDebouncer(settings, cache, publish_composite)
-        coalescer = Coalescer(commander)
+                debouncer = CompositeDebouncer(settings, cache, publish_composite)
+                coalescer = Coalescer(commander)
 
-        async def on_frame(frame: StatusFrame) -> None:
-            if frame.command == CommandType.SET_LEVEL:
-                cache.update(frame.room, frame.channel, frame.brightness)
-                if ack_tracker is not None:
-                    ack_tracker.notify(frame.room, frame.channel)
-            # Room-level state publish (back-compat: rako/room/N brightness).
-            await _publish_channel_state(mqtt_client, settings, frame)
-            if frame.command == CommandType.SET_LEVEL:
-                await debouncer.maybe_schedule(frame.room, frame.channel)
-            elif frame.command == CommandType.SET_SCENE:
-                # Wall-plate (or echoed app) scene fire: sync predicted per-channel
-                # + composite state so HA reflects the new look. No-op if unknown.
-                await _publish_scene_state(
-                    mqtt_client, settings, cache, catalog, frame.room, frame.scene or 0
+                async def on_frame(frame: StatusFrame) -> None:
+                    if frame.command == CommandType.SET_LEVEL:
+                        cache.update(frame.room, frame.channel, frame.brightness)
+                        if ack_tracker is not None:
+                            ack_tracker.notify(frame.room, frame.channel)
+                    # Room-level state publish (back-compat: rako/room/N brightness).
+                    await _publish_channel_state(mqtt_client, settings, frame)
+                    if frame.command == CommandType.SET_LEVEL:
+                        await debouncer.maybe_schedule(frame.room, frame.channel)
+                    elif frame.command == CommandType.SET_SCENE:
+                        # Wall-plate (or echoed app) scene fire: sync predicted
+                        # per-channel + composite state so HA reflects the new
+                        # look. No-op if unknown.
+                        await _publish_scene_state(
+                            mqtt_client, settings, cache, catalog, frame.room, frame.scene or 0
+                        )
+
+                udp_transport = await listen_status(settings.bridge, on_frame)
+
+                # Subscribe to per-channel STATE topics first and drain retained
+                # values into the cache before subscribing to /set topics. HA's
+                # MQTT light integration publishes /set commands with retain=True,
+                # so on reconnect the broker replays every previous command.
+                # Without a primed cache the diff filter cannot tell which of
+                # those are no-ops, and they all get sent to the bridge. Priming
+                # first means the diff filter is accurate by the time the first
+                # /set message lands.
+                state_filter = mqtt_mod.channel_state_filter(settings.mqtt.base_topic)
+                await mqtt_client.subscribe(state_filter, qos=1)
+                log.info("subscribed (cache-prime): %s", state_filter)
+                primed = await _drain_retained_state(mqtt_client, settings, cache, silence_sec=1.0)
+                log.info("cache primed: %d channels seeded from retained state", primed)
+                for topic in mqtt_mod.subscription_filters(settings.mqtt.base_topic):
+                    await mqtt_client.subscribe(topic, qos=1)
+                    log.info("subscribed: %s", topic)
+
+                async def consume() -> None:
+                    async for message in mqtt_client.messages:
+                        try:
+                            if await _maybe_prime_from_state_topic(settings, cache, message):
+                                continue
+                            await _handle_inbound(
+                                settings, coalescer, cache, message, mqtt_client, catalog
+                            )
+                        except Exception:
+                            log.exception("error handling inbound %s", message.topic)
+
+                consumer = asyncio.create_task(consume())
+                worker = asyncio.create_task(coalescer.run())
+
+                # Wait for either a deliberate shutdown or a session failure. A
+                # dropped broker connection surfaces as MqttError out of the
+                # consumer's message iterator, NOT here -- so race the tasks with
+                # FIRST_COMPLETED and re-raise a failed task. Parking on
+                # stop_event alone (the old behaviour) is exactly why a dead
+                # client was never noticed.
+                stop_waiter = asyncio.create_task(stop_event.wait())
+                done, _ = await asyncio.wait(
+                    {consumer, worker, stop_waiter},
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
-
-        udp_transport = await listen_status(settings.bridge, on_frame)
-
-        # Subscribe to per-channel STATE topics first and drain retained values
-        # into the cache before subscribing to /set topics. HA's MQTT light
-        # integration publishes /set commands with retain=True, so on reconnect
-        # the broker replays every previous command. Without a primed cache the
-        # diff filter cannot tell which of those are no-ops, and they all get
-        # sent to the bridge. Priming first means the diff filter is accurate
-        # by the time the first /set message lands.
-        state_filter = mqtt_mod.channel_state_filter(settings.mqtt.base_topic)
-        await mqtt_client.subscribe(state_filter, qos=1)
-        log.info("subscribed (cache-prime): %s", state_filter)
-        primed = await _drain_retained_state(mqtt_client, settings, cache, silence_sec=1.0)
-        log.info("cache primed: %d channels seeded from retained state", primed)
-        for topic in mqtt_mod.subscription_filters(settings.mqtt.base_topic):
-            await mqtt_client.subscribe(topic, qos=1)
-            log.info("subscribed: %s", topic)
-
-        async def consume() -> None:
-            async for message in mqtt_client.messages:
-                try:
-                    if await _maybe_prime_from_state_topic(settings, cache, message):
-                        continue
-                    await _handle_inbound(
-                        settings, coalescer, cache, message, mqtt_client, catalog
-                    )
-                except Exception:
-                    log.exception("error handling inbound %s", message.topic)
-
-        consumer = asyncio.create_task(consume())
-        worker = asyncio.create_task(coalescer.run())
-
-        await stop_event.wait()
-        log.info("shutting down")
-        consumer.cancel()
-        coalescer.stop()
-        udp_transport.close()
-        for task in (consumer, worker):
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
+                stop_waiter.cancel()
+                for task in (consumer, worker):
+                    if task in done and not task.cancelled() and task.exception():
+                        raise task.exception()
+                log.info("shutting down")
+        except aiomqtt.MqttError as exc:
+            if stop_event.is_set():
+                break
+            log.warning("mqtt connection lost (%s); reconnecting in %.0fs", exc, backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, backoff_cap)
+        finally:
+            if coalescer is not None:
+                coalescer.stop()
+            for task in (consumer, worker):
+                if task is not None:
+                    task.cancel()
+            for task in (consumer, worker):
+                if task is not None:
+                    try:
+                        await task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+            if udp_transport is not None:
+                udp_transport.close()
 
 
 def _setup_logging(debug: bool) -> None:
