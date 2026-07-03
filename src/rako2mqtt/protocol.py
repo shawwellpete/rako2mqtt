@@ -1,19 +1,21 @@
 """Rako bridge protocol primitives.
 
-Verified against rakomqtt (marengaz) and Rako Bridge API doc Rev 2.2.0.
+Verified against rakomqtt (marengaz) and Rako Bridge API doc Rev 2.2.2.
 
 Incoming UDP status frames arrive on port 9761 from the bridge:
-    [0x53='S'][len+5][?][room][channel][cmd][data0][data1=brightness]...
+    [0x53='S'][len+5][room_hi][room_lo][channel][cmd][data0][data1=brightness]...
+The room number is 10 bits big-endian across bytes 2-3 (rooms above 255 exist
+on larger installs).
 
-Outgoing commands go via HTTP GET to http://<bridge>/rako.cgi with query params
-room, ch, lev or sc. UDP outbound is documented as future work, see DEPLOYMENT.md.
+Outgoing commands go either as UDP datagrams to port 9761 (`to_udp_bytes`) or
+as HTTP GET to http://<bridge>/rako.cgi (`http_params`); see docs/wire_format.md.
 """
 
 from __future__ import annotations
 
 import enum
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 log = logging.getLogger(__name__)
 
@@ -59,7 +61,9 @@ class StatusFrame:
             raise DecodeError(f"unsupported frame: first byte={raw[0:1]!r}, len={len(raw)}")
         try:
             data_length = raw[1] - 5
-            room = raw[3]
+            # Room is 10 bits big-endian across bytes 2-3 (mirrors to_udp_bytes,
+            # which encodes room_hi/room_lo). Rooms <=255 have raw[2]==0.
+            room = ((raw[2] & 0x03) << 8) | raw[3]
             channel = raw[4]
             command = CommandType(raw[5])
         except (ValueError, IndexError) as exc:
@@ -98,12 +102,21 @@ class StatusFrame:
 
 @dataclass(frozen=True)
 class Command:
-    """A bridge command derived from an MQTT /set message."""
+    """A bridge command derived from an MQTT /set message.
+
+    `expect_ack` (0.4.4): whether the sender should wait for the bridge's
+    SET_LEVEL echo and retransmit/report-drop on silence. The bridge only
+    echoes commands that CHANGE a level, so the caller sets this False when
+    the channel cache says the command is a no-op; a no-op producing no echo
+    is normal, not a drop. Excluded from equality so command comparison stays
+    about intent (room/channel/level), not verification policy.
+    """
 
     room: int
     channel: int
     brightness: int | None = None
     scene: int | None = None
+    expect_ack: bool = field(default=True, compare=False)
 
     def http_params(self) -> dict[str, int]:
         if self.scene is not None:
@@ -132,6 +145,36 @@ class Command:
         body_for_crc = bytes([length]) + payload
         crc = (256 - (sum(body_for_crc) & 0xFF)) & 0xFF
         return bytes([0x52]) + body_for_crc + bytes([crc])
+
+
+def describe_raw(raw: bytes) -> dict[str, object]:
+    """Best-effort field extraction from an undecodable status frame, for the
+    frame log. A FADE_UP/FADE_DOWN/STOP wall-plate press is undecodable as a
+    StatusFrame (no level semantics) but its room/channel/command bytes are
+    still diagnostic gold; this surfaces them without pretending to decode.
+    """
+    out: dict[str, object] = {"raw": raw.hex()}
+    if len(raw) >= 6 and raw[0:1] == b"S":
+        out["room"] = ((raw[2] & 0x03) << 8) | raw[3]
+        out["ch"] = raw[4]
+        cmd = raw[5]
+        try:
+            out["cmd"] = CommandType(cmd).name
+        except ValueError:
+            out["cmd"] = _RAW_COMMAND_NAMES.get(cmd, f"0x{cmd:02X}")
+    return out
+
+
+# Commands the bridge broadcasts that StatusFrame deliberately does not decode
+# (no level payload to act on), named here so the frame log stays readable.
+_RAW_COMMAND_NAMES = {
+    0x01: "FADE_UP",
+    0x02: "FADE_DOWN",
+    0x08: "IDENT",
+    0x0D: "STORE",
+    0x0F: "STOP",
+    0x32: "FADE",
+}
 
 
 def brightness_to_scene(brightness: int) -> int:

@@ -1,9 +1,9 @@
-"""Per-channel ack tracker for UDP send-with-retry.
+"""Per-channel ack tracker for send-with-retry (both transports since 0.4.4).
 
-UDP commands to the Rako bridge are fire-and-forget; the bridge replies with a
-SET_LEVEL status frame on the same UDP port when it has processed each command.
-Treating that status frame as an ACK lets the commander retransmit on packet
-loss instead of silently dropping the command.
+The bridge broadcasts a SET_LEVEL status frame on UDP/9761 when it processes a
+level-changing command, whether that command arrived by UDP or HTTP. Treating
+that status frame as an ACK lets the commander retransmit a command the bridge
+silently dropped instead of losing it.
 
 Match by (room, channel). We do NOT match on brightness: the bridge may report a
 slightly different applied level (rounding, scene curve), and a wall-plate

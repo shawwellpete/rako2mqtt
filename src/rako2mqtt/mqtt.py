@@ -59,6 +59,19 @@ def room_scene_topic(base: str, room: int) -> str:
     return f"{base}/room/{room}/scene"
 
 
+def bridge_dropped_topic(base: str) -> str:
+    """Dropped-command event topic (0.4.4). Published (non-retained) when a
+    command produced no bridge echo after its full retry budget — the bridge
+    silently dropped it. HA can count these / alert on repeats."""
+    return f"{base}/bridge/dropped"
+
+
+def encode_dropped_event(room: int, channel: int, brightness: int | None, attempts: int) -> bytes:
+    return json.dumps(
+        {"room": room, "channel": channel, "brightness": brightness, "attempts": attempts}
+    ).encode("utf-8")
+
+
 def composite_state_topic(base: str, light: RgbwLight) -> str:
     return f"{base}/light/{light.id}/state"
 

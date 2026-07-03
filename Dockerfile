@@ -24,8 +24,11 @@ RUN pip install --no-cache-dir /tmp/*.whl && rm -f /tmp/*.whl
 USER app
 WORKDIR /home/app
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD python -c "import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1); s.bind(('', 0)); s.close()" || exit 1
+# The bridge touches /tmp/rako2mqtt-heartbeat every 10s while an MQTT session
+# is up (main.py beat()); a stale mtime means wedged or disconnected, not just
+# "the process exists".
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD ["python", "-c", "import os,sys,time; sys.exit(0 if time.time()-os.stat('/tmp/rako2mqtt-heartbeat').st_mtime < 60 else 1)"]
 
 ENTRYPOINT ["python", "-m", "rako2mqtt"]
 CMD ["--config", "/config/rakomqtt.yaml"]

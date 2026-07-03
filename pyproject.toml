@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rako2mqtt"
-version = "0.4.3"
+version = "0.4.4"
 description = "Rako lighting <-> MQTT bridge (async, native RGBW)"
 requires-python = ">=3.12"
 dependencies = [

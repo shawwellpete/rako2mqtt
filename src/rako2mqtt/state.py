@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
@@ -59,6 +60,35 @@ class ChannelCache:
         return CompositeState(state=state, brightness=bri, rgbw=(r, g, b, w))
 
 
+class SceneEchoGuard:
+    """Suppress the bridge's SET_SCENE echo of a scene WE just fired (0.4.4).
+
+    An HA-originated room scene publishes its scene event + predicted state
+    immediately; the bridge then broadcasts the same SET_SCENE back 0-2s later
+    (verified in production logs 2026-07-03), which used to publish everything
+    a second time — double-firing any HA automation on rako/room/N/scene.
+
+    record() when we fire a scene ourselves; suppress() consumes the matching
+    entry once, so a genuine wall-plate press of the same scene later still
+    gets through. Entries older than `window_sec` are ignored and pruned.
+    """
+
+    def __init__(self, window_sec: float = 3.0, clock: Callable[[], float] = time.monotonic):
+        self._window = window_sec
+        self._clock = clock
+        self._fired: dict[tuple[int, int], float] = {}
+
+    def record(self, room: int, scene: int) -> None:
+        now = self._clock()
+        # Lazy prune so abandoned entries (bridge never echoed) don't accumulate.
+        self._fired = {k: t for k, t in self._fired.items() if now - t <= self._window}
+        self._fired[(room, scene)] = now
+
+    def suppress(self, room: int, scene: int) -> bool:
+        ts = self._fired.pop((room, scene), None)
+        return ts is not None and (self._clock() - ts) <= self._window
+
+
 class CompositeDebouncer:
     """Coalesces rapid per-channel broadcasts into one composite publish per fixture.
 
@@ -77,6 +107,8 @@ class CompositeDebouncer:
         self._publish = publish_cb
         self._pending: dict[str, asyncio.TimerHandle] = {}
         self._lock = asyncio.Lock()
+        # Strong refs to in-flight publish tasks (asyncio holds only weak refs).
+        self._tasks: set[asyncio.Task] = set()
 
     async def maybe_schedule(self, room: int, channel: int) -> None:
         light = self._settings.light_for(room, channel)
@@ -103,7 +135,16 @@ class CompositeDebouncer:
             state.state,
         )
         # publish is a coroutine; schedule it on the loop and don't await here
-        asyncio.create_task(self._publish(light, state))
+        task = asyncio.create_task(self._publish(light, state))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def cancel_pending(self) -> None:
+        """Cancel un-fired timers. Called on MQTT session teardown so a stale
+        timer doesn't publish on a closed client after reconnect."""
+        for handle in self._pending.values():
+            handle.cancel()
+        self._pending.clear()
 
 
 def split_rgbw_command(

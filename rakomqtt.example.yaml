@@ -35,5 +35,17 @@ lights:
 # HA RGBW write into a single state publish.
 rgbw_debounce_ms: 50
 
+# Optional structured frame log (0.4.4): one JSON line per bridge-facing event
+# (every tx command, every rx status frame including undecodable wall-plate
+# FADE presses, and every command dropped after exhausting ack retries).
+# The Rako bridge keeps no on-device history, so this file is your forensic
+# record of "what happened to room R channel C at HH:MM":
+#   jq 'select(.room == 41 and .ch == 14)' frames.jsonl
+# Mount a volume for the directory (see docker-compose.yml) and uncomment:
+# frame_log:
+#   path: /data/frames.jsonl
+#   max_bytes: 10000000    # rotate when the file exceeds this
+#   backups: 2             # rotated files kept (.1, .2)
+
 # Set true for a smoke test: logs every intended command without sending it.
 dry_run: false

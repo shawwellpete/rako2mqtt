@@ -169,3 +169,42 @@ def test_udp_room_id_above_255_uses_high_byte():
 )
 def test_brightness_to_scene_windows(brightness, scene):
     assert brightness_to_scene(brightness) == scene
+
+
+def test_decode_room_above_255_uses_high_bits():
+    # Room is 10 bits big-endian across bytes 2-3 (0.4.4 fix): raw[2] carries
+    # the two high bits. Room 300 = 0x12C -> hi=0x01, lo=0x2C.
+    raw = bytes([ord("S"), 7, 0x01, 0x2C, 5, CommandType.SET_LEVEL.value, 0x00, 200])
+    frame = StatusFrame.decode(raw)
+    assert frame.room == 300
+    assert frame.channel == 5
+    assert frame.brightness == 200
+
+
+def test_udp_encode_decode_room_roundtrip():
+    # to_udp_bytes writes room_hi/room_lo; decode must read them back the same
+    # way (the status frame layout matches the command layout after byte 0).
+    cmd = Command(room=300, channel=5, brightness=200)
+    wire = cmd.to_udp_bytes()
+    status = b"S" + wire[1:]
+    frame = StatusFrame.decode(status)
+    assert frame.room == 300
+    assert frame.channel == 5
+
+
+def test_command_equality_ignores_expect_ack():
+    # expect_ack is verification policy, not intent; coalescer/tests compare
+    # commands by intent.
+    assert Command(room=41, channel=3, brightness=255, expect_ack=False) == Command(
+        room=41, channel=3, brightness=255, expect_ack=True
+    )
+
+
+def test_describe_raw_names_fade_commands():
+    from rako2mqtt.protocol import describe_raw
+
+    raw = bytes([ord("S"), 5, 0, 49, 3, 0x01])  # FADE_UP room 49 ch 3
+    info = describe_raw(raw)
+    assert info["room"] == 49
+    assert info["ch"] == 3
+    assert info["cmd"] == "FADE_UP"

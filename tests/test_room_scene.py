@@ -86,3 +86,25 @@ async def test_retained_set_is_ignored() -> None:
     await _handle_inbound(_settings(), coalescer, ChannelCache(), msg, client, None)
     assert client.published == []
     assert coalescer.submitted == []
+
+
+async def test_room_command_records_scene_in_guard() -> None:
+    # 0.4.4: an HA-originated room scene must be recorded so the bridge's
+    # SET_SCENE echo (verified double-fire, prod logs 2026-07-03) is suppressed.
+    from rako2mqtt.state import SceneEchoGuard
+
+    guard = SceneEchoGuard()
+    client = _FakeClient()
+    msg = _Msg("rako/room/49/set", b'{"scene": 3}')
+    await _handle_inbound(_settings(), _FakeCoalescer(), ChannelCache(), msg, client, None, guard)
+    assert guard.suppress(49, 3) is True
+
+
+async def test_retained_set_does_not_record_in_guard() -> None:
+    from rako2mqtt.state import SceneEchoGuard
+
+    guard = SceneEchoGuard()
+    client = _FakeClient()
+    msg = _Msg("rako/room/49/set", b'{"scene": 3}', retain=True)
+    await _handle_inbound(_settings(), _FakeCoalescer(), ChannelCache(), msg, client, None, guard)
+    assert guard.suppress(49, 3) is False

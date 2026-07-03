@@ -4,8 +4,11 @@ Between MQTT-set receipt and bridge send, replace any not-yet-sent command for
 the same target key with the newer one. Stops colour-wheel drags from queuing
 a long tail of stale intermediate positions while the worker drains.
 
-Independent keys (different lights, different channels) are sent independently;
-a backlog on one fixture never blocks another.
+Independent keys (different lights, different channels) supersede independently:
+a burst of updates to one fixture never *queues behind* stale updates to
+another. Actual sends are still serialised by the single worker — the bridge
+processes one command at a time anyway — so a large batch on one key does delay
+the first send for the next key by that batch's wall-clock.
 """
 
 from __future__ import annotations

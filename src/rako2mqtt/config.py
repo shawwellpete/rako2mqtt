@@ -45,6 +45,19 @@ class MqttConfig:
 
 
 @dataclass(frozen=True)
+class FrameLogConfig:
+    """Structured JSONL frame log (0.4.4). One line per bridge-facing event:
+    every tx command, every rx status frame (including undecodable ones), and
+    every command dropped after exhausting ack retries. The forensic answer to
+    "what happened to room R channel C at HH:MM" without DEBUG log noise.
+    """
+
+    path: str
+    max_bytes: int = 10_000_000  # rotate when the file exceeds this
+    backups: int = 2  # rotated files kept: frames.jsonl.1 .. .N
+
+
+@dataclass(frozen=True)
 class RgbwLight:
     id: str
     name: str
@@ -72,6 +85,7 @@ class Settings:
     lights: list[RgbwLight] = field(default_factory=list)
     dry_run: bool = False
     rgbw_debounce_ms: int = 50
+    frame_log: FrameLogConfig | None = None  # omit the frame_log: section to disable
 
     def light_for(self, room: int, channel: int) -> RgbwLight | None:
         for light in self.lights:
@@ -154,12 +168,24 @@ def load(path: str | Path) -> Settings:
 
     _validate_no_channel_overlap(lights)
 
+    frame_log_raw = raw.get("frame_log")
+    frame_log: FrameLogConfig | None = None
+    if frame_log_raw:
+        if not isinstance(frame_log_raw, dict):
+            raise ValueError("rakomqtt.yaml: frame_log must be a mapping (path, max_bytes, backups)")
+        frame_log = FrameLogConfig(
+            path=str(_require(frame_log_raw, "path", "frame_log")),
+            max_bytes=int(frame_log_raw.get("max_bytes", 10_000_000)),
+            backups=int(frame_log_raw.get("backups", 2)),
+        )
+
     return Settings(
         bridge=bridge,
         mqtt=mqtt,
         lights=lights,
         dry_run=bool(raw.get("dry_run", False)),
         rgbw_debounce_ms=int(raw.get("rgbw_debounce_ms", 50)),
+        frame_log=frame_log,
     )
 
 

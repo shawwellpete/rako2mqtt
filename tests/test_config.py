@@ -165,3 +165,53 @@ def test_non_rgbw_light_type_rejected(tmp_path):
     )
     with pytest.raises(ValueError, match="rgbw"):
         config.load(path)
+
+
+def test_frame_log_defaults_to_disabled(tmp_path):
+    path = _write(
+        tmp_path,
+        """
+        bridge:
+          host: 192.168.1.106
+        mqtt:
+          host: mosquitto
+        """,
+    )
+    assert config.load(path).frame_log is None
+
+
+def test_frame_log_parses(tmp_path):
+    path = _write(
+        tmp_path,
+        """
+        bridge:
+          host: 192.168.1.106
+        mqtt:
+          host: mosquitto
+        frame_log:
+          path: /data/frames.jsonl
+          max_bytes: 5000000
+          backups: 3
+        """,
+    )
+    settings = config.load(path)
+    assert settings.frame_log is not None
+    assert settings.frame_log.path == "/data/frames.jsonl"
+    assert settings.frame_log.max_bytes == 5_000_000
+    assert settings.frame_log.backups == 3
+
+
+def test_frame_log_requires_path(tmp_path):
+    path = _write(
+        tmp_path,
+        """
+        bridge:
+          host: 192.168.1.106
+        mqtt:
+          host: mosquitto
+        frame_log:
+          max_bytes: 5000000
+        """,
+    )
+    with pytest.raises(ValueError, match="path"):
+        config.load(path)
